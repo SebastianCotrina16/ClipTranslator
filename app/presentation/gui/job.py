@@ -20,6 +20,7 @@ from app.domain.subtitle_style import SubtitleStyle
 from app.infrastructure.ffmpeg import render_video
 from app.infrastructure.github_releases import GitHubReleases, installed_version
 from app.infrastructure.gpu import sustained_utilization
+from app.infrastructure.ollama_update import outdated_ollama, update_ollama
 from app.infrastructure.prompt_renderer import PromptRenderer
 from app.infrastructure.self_update import download_installer
 from app.infrastructure.subtitle_files import video_name
@@ -448,14 +449,46 @@ class UpdateDownloadJob(QObject):
 
 class UpdateCheckJob(QObject):
     found = Signal(object)
+    ollama_outdated = Signal(str)
     finished = Signal()
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__()
+        self._settings = settings
 
     @Slot()
     def run(self) -> None:
+        release = None
         try:
             release = newer_release(installed_version(), GitHubReleases())
             if release is not None:
                 self.found.emit(release)
         except Exception:
             log.exception("Update check failed")
+        if release is None:
+            self._check_ollama()
         self.finished.emit()
+
+    def _check_ollama(self) -> None:
+        try:
+            outdated = outdated_ollama(self._settings.translation)
+        except Exception:
+            log.exception("Checking the Ollama version failed")
+            return
+        if outdated is not None:
+            self.ollama_outdated.emit(outdated)
+
+
+class OllamaUpdateJob(QObject):
+    succeeded = Signal(str)
+    failed = Signal(str)
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            version = update_ollama()
+        except Exception as error:
+            log.exception("Updating Ollama failed")
+            self.failed.emit(str(error))
+            return
+        self.succeeded.emit(version)

@@ -43,7 +43,7 @@ from app.domain.subtitles import format_for_screen
 from app.infrastructure.diagnostics import create_report, report_name
 from app.infrastructure.ffmpeg import has_video
 from app.infrastructure.github_releases import installed_version
-from app.infrastructure.llm.ollama import stop_launched_servers
+from app.infrastructure.llm.ollama import OLLAMA_DOWNLOAD_URL, stop_launched_servers
 from app.infrastructure.self_update import can_update_itself, launch_installer
 from app.presentation.gui.background import BackgroundRunner
 from app.presentation.gui.clip_queue import ClipList, ClipStatus
@@ -55,6 +55,7 @@ from app.presentation.gui.job import (
     ExportAllVideosJob,
     ExportVideoJob,
     JobRequest,
+    OllamaUpdateJob,
     PrepareJob,
     RetranslateJob,
     SubtitleJob,
@@ -427,6 +428,7 @@ class MainWindow(QMainWindow):
         self._runner.finished.connect(self._on_job_finished)
         self._banner.download_requested.connect(lambda url: QDesktopServices.openUrl(QUrl(url)))
         self._banner.update_requested.connect(self._install_update)
+        self._banner.ollama_update_requested.connect(self._update_ollama)
         shortcuts = {
             QKeySequence.StandardKey.Undo: self._model.undo_stack.undo,
             QKeySequence.StandardKey.Redo: self._model.undo_stack.redo,
@@ -889,7 +891,8 @@ class MainWindow(QMainWindow):
     def _check_for_updates(self) -> None:
         if self._update_runner.busy:
             return
-        job = UpdateCheckJob()
+        job = UpdateCheckJob(self._settings)
+        job.ollama_outdated.connect(self._banner.show_ollama)
         job.found.connect(
             lambda release: self._show_update(release) if isinstance(release, Release) else None
         )
@@ -904,13 +907,7 @@ class MainWindow(QMainWindow):
         release = self._release
         if release is None or release.installer is None or self._update_runner.busy:
             return
-        if self._is_working():
-            QMessageBox.information(
-                self,
-                "Update",
-                "ClipTranslator is still working. Wait until it finishes, "
-                "or cancel it, and then click Update now.",
-            )
+        if not self._ready_to_update("Update now"):
             return
         answer = QMessageBox.question(
             self,
@@ -929,6 +926,50 @@ class MainWindow(QMainWindow):
         self._updating = True
         self._banner.show_progress("Downloading the update…")
         self._update_runner.start(job, ("succeeded", "failed"))
+        self._update_buttons()
+
+    def _ready_to_update(self, button: str) -> bool:
+        if not self._is_working():
+            return True
+        QMessageBox.information(
+            self,
+            "Update",
+            "ClipTranslator is still working. Wait until it finishes, "
+            f"or cancel it, and then click {button}.",
+        )
+        return False
+
+    def _update_ollama(self) -> None:
+        if self._update_runner.busy or not self._ready_to_update("Update Ollama"):
+            return
+        answer = QMessageBox.question(
+            self,
+            "Update Ollama",
+            "Ollama will close while it updates, so other programs that use it will stop "
+            "working for a moment. Your models are kept.\n\nUpdate Ollama now?",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        job = OllamaUpdateJob()
+        job.succeeded.connect(self._on_ollama_updated)
+        job.failed.connect(self._on_ollama_update_failed)
+        self._updating = True
+        self._banner.show_progress(
+            "Updating Ollama… This can take several minutes. You can keep editing subtitles."
+        )
+        self._update_runner.start(job, ("succeeded", "failed"))
+        self._update_buttons()
+
+    def _on_ollama_updated(self, version: str) -> None:
+        self._updating = False
+        self._banner.hide()
+        self._stage.setText(f"Ollama was updated to {version}.")
+        self._notifier.notify("Ollama updated", f"Ollama {version} is ready.")
+        self._update_buttons()
+
+    def _on_ollama_update_failed(self, message: str) -> None:
+        self._updating = False
+        self._banner.show_ollama_failure(message, OLLAMA_DOWNLOAD_URL)
         self._update_buttons()
 
     def _run_installer(self, installer: Path) -> None:
@@ -1110,6 +1151,7 @@ class MainWindow(QMainWindow):
         if self._updating:
             for widget in (
                 self._start_button,
+                self._retranslate_button,
                 self._process_all_button,
                 self._export_all_button,
                 self._export_video_button,

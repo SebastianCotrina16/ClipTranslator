@@ -1,3 +1,7 @@
+## 1.8.1
+
+- **Update Ollama from the app:** if your Ollama is too old for the new translation speed, a message appears at the top. Click **Update Ollama** and the app does the rest. Your models are kept.
+
 ## 1.8.0
 
 - **Much faster reviewing and translating** on GPUs with little memory, with the same model. It also leaves more GPU memory free for your games, OBS and browser.

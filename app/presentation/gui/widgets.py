@@ -108,12 +108,14 @@ class NoticeBox(QFrame):
 class UpdateBanner(QFrame):
     download_requested = Signal(str)
     update_requested = Signal()
+    ollama_update_requested = Signal()
 
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("banner")
         self._url = ""
         self._automatic = False
+        self._for_ollama = False
         self._label = QLabel()
         self._label.setObjectName("bannerText")
         self._label.setWordWrap(True)
@@ -134,6 +136,7 @@ class UpdateBanner(QFrame):
     def show_release(self, version: str, url: str, automatic: bool) -> None:
         self._url = url
         self._automatic = automatic
+        self._for_ollama = False
         name = f"<b>ClipTranslator {version.lstrip('v')} is available.</b> "
         if automatic:
             self._label.setText(name + "Update now and the app will reopen when it is done.")
@@ -141,6 +144,28 @@ class UpdateBanner(QFrame):
         else:
             self._label.setText(name + "Download the new installer and run it to update.")
             self._action.setText("Download")
+        self._set_busy(False)
+        self.show()
+
+    def show_ollama(self, version: str) -> None:
+        self._for_ollama = True
+        self._label.setText(
+            f"<b>Your Ollama ({html.escape(version)}) is out of date.</b> "
+            "Update it to translate much faster. It takes a few minutes."
+        )
+        self._action.setText("Update Ollama")
+        self._set_busy(False)
+        self.show()
+
+    def show_ollama_failure(self, message: str, url: str) -> None:
+        self._for_ollama = False
+        self._automatic = False
+        self._url = url
+        self._label.setText(
+            f"<b>Ollama was not updated.</b> {html.escape(message)} "
+            "Download it and run the installer."
+        )
+        self._action.setText("Download")
         self._set_busy(False)
         self.show()
 
@@ -161,7 +186,9 @@ class UpdateBanner(QFrame):
         self._dismiss.setEnabled(not busy)
 
     def _on_action(self) -> None:
-        if self._automatic:
+        if self._for_ollama:
+            self.ollama_update_requested.emit()
+        elif self._automatic:
             self.update_requested.emit()
         else:
             self.download_requested.emit(self._url)
