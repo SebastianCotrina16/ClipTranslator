@@ -1,3 +1,7 @@
+## 1.7.3
+
+- **Japanese prompts:** "Translate the prompts on screen" now works on Japanese Gartic Phone albums. Nothing extra to download.
+
 ## 1.7.2
 
 - **No more "stuck" progress bar:** while reviewing and translating, the bar now moves line by line and shows how much of the step is done and about how long is left. Long clips take a while on smaller GPUs, but now you can see it working.

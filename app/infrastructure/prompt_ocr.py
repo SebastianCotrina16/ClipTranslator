@@ -16,11 +16,13 @@ from app.domain.screen_prompts import (
     Box,
     Detection,
     PromptScan,
+    east_asian_letters,
     group_lines,
     is_album_title,
     is_button,
     is_players_title,
     is_readable,
+    join_lines,
     union,
 )
 from app.infrastructure.ffmpeg import ffmpeg_executable, video_info
@@ -49,6 +51,10 @@ SIDE_GAP = 8
 TITLE_TOLERANCE = 25
 CHUNK = 1 << 16
 LOOK_VERSION = 1
+EAST_ASIAN_READER = "PP-OCRv6_rec_small"
+EAST_ASIAN_SCORE = 0.8
+SINGLE_LETTER_SCORE = 0.95
+TITLE_AREA = 0.45
 
 
 class OcrModelError(RuntimeError):
@@ -98,6 +104,19 @@ def corners(points: Any) -> Box:
         float(points[:, 0].max()),
         float(points[:, 1].max()),
     )
+
+
+def crop_of(image: np.ndarray, box: Box) -> np.ndarray:
+    x0, y0, x1, y1 = (int(value) for value in box)
+    return np.ascontiguousarray(image[max(y0, 0) : y1, max(x0, 0) : x1])
+
+
+def layout_from(listed: list[tuple[Box, str]]) -> dict[str, Any] | None:
+    album = next((box for box, text in listed if is_album_title(text)), None)
+    players = next((box for box, text in listed if is_players_title(text)), None)
+    if album is None or players is None:
+        return None
+    return {"left": int(players[2]), "title": album}
 
 
 def on_light_card(image: np.ndarray, box: Box) -> bool:
@@ -169,6 +188,7 @@ class PromptScanner:
         self.use_gpu = use_gpu
         self._detector: Any = None
         self._reader: Any = None
+        self._east_asian_reader: Any = None
 
     def prepare(self, progress: FractionCallback | None = None) -> None:
         if not ocr_models_ready(self.models_dir):
@@ -205,6 +225,7 @@ class PromptScanner:
             "models": {name: digest for name, (_, digest) in OCR_MODELS.items()},
             "rate": SCANS_PER_SECOND,
             "look": LOOK_VERSION,
+            "east_asian": EAST_ASIAN_READER,
         }
 
     def scan(self, media: Path, progress: FractionCallback | None = None) -> PromptScan:
@@ -228,9 +249,10 @@ class PromptScanner:
         if self._detector is None:
             self._detector = self._engine(self.use_gpu)
             self._reader = self._engine(False)
+            self._east_asian_reader = self._engine(False, east_asian=True)
         return self._detector, self._reader
 
-    def _engine(self, gpu: bool) -> Any:
+    def _engine(self, gpu: bool, east_asian: bool = False) -> Any:
         if not ocr_models_ready(self.models_dir):
             raise OcrModelError("The text reader models are not downloaded.")
         from rapidocr import RapidOCR
@@ -240,11 +262,20 @@ class PromptScanner:
             "Global.log_level": "error",
             "Global.use_cls": False,
             "Det.model_path": str(ocr_model_path(self.models_dir, "detect")),
-            "Rec.model_path": str(ocr_model_path(self.models_dir, "read")),
-            "Rec.lang_type": LangRec.ESLAV,
-            "Rec.ocr_version": OCRVersion.PPOCRV5,
-            "Rec.model_type": ModelType.MOBILE,
         }
+        if east_asian:
+            params |= {
+                "Rec.lang_type": LangRec.CH,
+                "Rec.ocr_version": OCRVersion.PPOCRV6,
+                "Rec.model_type": ModelType.SMALL,
+            }
+        else:
+            params |= {
+                "Rec.model_path": str(ocr_model_path(self.models_dir, "read")),
+                "Rec.lang_type": LangRec.ESLAV,
+                "Rec.ocr_version": OCRVersion.PPOCRV5,
+                "Rec.model_type": ModelType.MOBILE,
+            }
         if gpu:
             params |= {
                 "EngineConfig.onnxruntime.use_cuda": True,
@@ -254,24 +285,43 @@ class PromptScanner:
 
     def _layout(self, frame: np.ndarray) -> dict[str, Any] | None:
         _, reader = self._engines()
-        result = reader(frame, use_cls=False)
+        result = reader(frame, use_det=True, use_cls=False, use_rec=True)
         if result.boxes is None:
             return None
         listed = [
             (corners(points), text) for points, text in zip(result.boxes, result.txts, strict=False)
         ]
-        album = next((box for box, text in listed if is_album_title(text)), None)
-        players = next((box for box, text in listed if is_players_title(text)), None)
-        if album is None or players is None:
-            return None
-        return {"left": int(players[2]), "title": album}
+        return layout_from(listed) or layout_from(self._east_asian_titles(frame))
+
+    def _east_asian_titles(self, frame: np.ndarray) -> list[tuple[Box, str]]:
+        detector, _ = self._engines()
+        found = detector(frame, use_det=True, use_cls=False, use_rec=False)
+        if found.boxes is None:
+            return []
+        limit = frame.shape[0] * TITLE_AREA
+        boxes = [box for box in map(corners, found.boxes) if box[3] < limit]
+        return [(box, self._read_east_asian(crop_of(frame, box))) for box in boxes]
+
+    def _read_east_asian(self, crop: np.ndarray) -> str:
+        self._engines()
+        if crop.size == 0:
+            return ""
+        result = self._east_asian_reader(crop, use_det=False, use_cls=False, use_rec=True)
+        if not result.txts:
+            return ""
+        text, score = result.txts[0], result.scores[0]
+        letters = east_asian_letters(text)
+        needed = EAST_ASIAN_SCORE if letters > 1 else SINGLE_LETTER_SCORE
+        return text if letters and score >= needed else ""
 
     def _read_line(self, image: np.ndarray, box: Box) -> str:
         _, reader = self._engines()
-        x0, y0, x1, y1 = (int(value) for value in box)
-        crop = np.ascontiguousarray(image[max(y0, 0) : y1, max(x0, 0) : x1])
+        crop = crop_of(image, box)
         if crop.size == 0:
             return ""
+        east_asian = self._read_east_asian(crop)
+        if east_asian:
+            return east_asian
         result = reader(crop, use_det=False, use_cls=False, use_rec=True)
         return result.txts[0] if result.txts else ""
 
@@ -303,7 +353,7 @@ class PromptScanner:
             area = union(group)
             if not on_light_card(view, area):
                 continue
-            text = " ".join(part for part in (self._read_line(view, box) for box in group) if part)
+            text = join_lines(self._read_line(view, box) for box in group)
             if not is_readable(text) or is_button(text):
                 continue
             box = (

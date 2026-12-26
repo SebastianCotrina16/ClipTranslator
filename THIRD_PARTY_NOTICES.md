@@ -11,7 +11,7 @@ ClipTranslator uses the following third-party models and software. Each one is d
 | Qwen 3.5 (4B, 9B, 27B) | Alibaba Cloud, Qwen Team | Apache-2.0 | https://huggingface.co/Qwen |
 | UVR-MDX-NET-Voc_FT | Ultimate Vocal Remover project | MIT | https://github.com/Anjok07/ultimatevocalremovergui |
 | Silero VAD | Silero Team | MIT | https://github.com/snakers4/silero-vad |
-| PP-OCRv6 text detection, PP-OCRv5 Slavic text recognition (ONNX) | PaddlePaddle, converted by RapidAI | Apache-2.0 | https://github.com/RapidAI/RapidOCR |
+| PP-OCRv6 text detection and recognition, PP-OCRv5 Slavic text recognition (ONNX) | PaddlePaddle, converted by RapidAI | Apache-2.0 | https://github.com/RapidAI/RapidOCR |
 
 ## Included in the Windows installer
 

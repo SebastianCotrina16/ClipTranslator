@@ -25,10 +25,12 @@ from app.domain.screen_prompts import (
     is_album_title,
     is_button,
     is_players_title,
+    is_readable,
+    join_lines,
     prompt_key,
 )
 from app.domain.subtitle_style import SubtitleStyle
-from app.infrastructure.prompt_ocr import bubble_look
+from app.infrastructure.prompt_ocr import PromptScanner, bubble_look
 from app.infrastructure.prompt_renderer import PromptRenderer, nunito
 from app.infrastructure.subtitle_files import video_name
 from app.presentation.gui.video_style_dialog import VideoStyleDialog
@@ -256,3 +258,48 @@ def test_a_fading_prompt_appears_already_translated() -> None:
     assert placed.text == "Fox"
     middle = np.array(CARD) * 0.5 + np.array(PURPLE) * 0.5
     assert np.abs(faded[305, 906][::-1] - middle).max() <= 3
+
+
+def test_japanese_albums_are_found() -> None:
+    assert is_album_title("しづきのアルバム") and is_album_title("GEVOのアルバム")
+    assert is_players_title("プレイヤー") and is_button("ホーム")
+    assert not is_album_title("猫がピアノを弾いている")
+    assert is_readable("犬") and not is_readable("a")
+
+
+def test_japanese_lines_are_joined_without_a_space() -> None:
+    assert join_lines(["巫女っぽい", "", "女の子"]) == "巫女っぽい女の子"
+    assert join_lines(["Harry", "Potter"]) == "Harry Potter"
+    assert join_lines(["ピカチュウ", "Pikachu"]) == "ピカチュウ Pikachu"
+
+
+def test_short_japanese_prompts_are_not_taken_for_pieces_of_longer_ones() -> None:
+    mapping = canonical_keys(["犬", "犬と猫の結婚式", "空飛ぶスパゲッティ", "空飛ぶスパゲッテ"])
+    assert mapping["犬"] == "犬"
+    assert mapping["空飛ぶスパゲッテ"] == "空飛ぶスパゲッティ"
+
+
+class FakeLineReader:
+    def __init__(self, text: str, score: float) -> None:
+        self.txts, self.scores = (text,), (score,)
+
+    def __call__(self, image: np.ndarray, **options: Any) -> FakeLineReader:
+        return self
+
+
+@pytest.mark.parametrize(
+    ("east_asian", "score", "expected"),
+    [
+        ("猫の絵", 0.97, "猫の絵"),
+        ("猫の絵", 0.5, "лиса"),
+        ("大", 0.85, "лиса"),
+        ("Лnca", 0.99, "лиса"),
+    ],
+)
+def test_the_japanese_reader_only_wins_when_it_is_sure(
+    tmp_path: Path, east_asian: str, score: float, expected: str
+) -> None:
+    scanner = PromptScanner(tmp_path, use_gpu=False)
+    scanner._detector = scanner._reader = FakeLineReader("лиса", 0.9)
+    scanner._east_asian_reader = FakeLineReader(east_asian, score)
+    assert scanner._read_line(np.zeros((40, 200, 3), np.uint8), (0, 0, 200, 40)) == expected

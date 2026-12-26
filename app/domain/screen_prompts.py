@@ -10,7 +10,7 @@ from typing import Any
 
 Box = tuple[float, float, float, float]
 
-ALBUM_WORDS = ("ALBUM", "АЛЬБОМ")
+ALBUM_WORDS = ("ALBUM", "АЛЬБОМ", "アルバム")
 PLAYERS_WORDS = {
     "PLAYERS",
     "JUGADORES",
@@ -22,6 +22,7 @@ PLAYERS_WORDS = {
     "GRACZE",
     "OYUNCULAR",
     "SPELERS",
+    "プレイヤー",
 }
 BUTTON_WORDS = {
     "BACK",
@@ -45,12 +46,18 @@ BUTTON_WORDS = {
     "ДАЛЕЕ",
     "ДАЛЬШЕ",
     "ГЛАВНАЯ",
+    "ホーム",
+    "戻る",
+    "次へ",
+    "続ける",
 }
 LATIN_TWINS = str.maketrans("AOMBEHKPCTXY", "АОМВЕНКРСТХУ")
 MIN_LETTERS = 2
 LINE_GAP = 0.9
 LINE_OVERLAP = 0.4
 SIMILAR_READING = 0.9
+MIN_CUT_SHARE = 0.7
+EAST_ASIAN = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
 
 
 class PromptStyle(StrEnum):
@@ -72,25 +79,46 @@ def plain(text: str) -> str:
     return "".join(c for c in decomposed if not unicodedata.combining(c)).strip()
 
 
+PLAIN_ALBUM_WORDS = tuple(plain(word) for word in ALBUM_WORDS)
+PLAIN_PLAYERS_WORDS = {plain(word) for word in PLAYERS_WORDS}
+PLAIN_BUTTON_WORDS = {plain(word) for word in BUTTON_WORDS}
+
+
 def is_album_title(text: str) -> bool:
     words = plain(text)
-    return any(word in words or word in words.translate(LATIN_TWINS) for word in ALBUM_WORDS)
+    return any(word in words or word in words.translate(LATIN_TWINS) for word in PLAIN_ALBUM_WORDS)
 
 
 def is_players_title(text: str) -> bool:
     words = plain(text)
-    return words in PLAYERS_WORDS or words.translate(LATIN_TWINS) in PLAYERS_WORDS
+    return words in PLAIN_PLAYERS_WORDS or words.translate(LATIN_TWINS) in PLAIN_PLAYERS_WORDS
 
 
 def is_button(text: str) -> bool:
     words = plain(text)
-    if words in BUTTON_WORDS:
+    if words in PLAIN_BUTTON_WORDS:
         return True
-    return len(words) >= 4 and any(button.startswith(words) for button in BUTTON_WORDS)
+    return len(words) >= 4 and any(button.startswith(words) for button in PLAIN_BUTTON_WORDS)
+
+
+def east_asian_letters(text: str) -> int:
+    return len(EAST_ASIAN.findall(text))
 
 
 def is_readable(text: str) -> bool:
+    if east_asian_letters(text):
+        return True
     return sum(character.isalpha() for character in text) >= MIN_LETTERS
+
+
+def join_lines(lines: Iterable[str]) -> str:
+    joined = ""
+    for line in lines:
+        if not line:
+            continue
+        touching = joined and EAST_ASIAN.match(joined[-1]) and EAST_ASIAN.match(line[0])
+        joined += line if not joined or touching else f" {line}"
+    return joined
 
 
 def prompt_key(text: str) -> str:
@@ -101,6 +129,8 @@ def cut_from(short: str, long: str) -> bool:
     if short == long:
         return False
     at = long.find(short)
+    if at >= 0 and east_asian_letters(short):
+        return len(short) >= MIN_CUT_SHARE * len(long)
     if at >= 0:
         before = long[at - 1] if at > 0 else " "
         after = long[at + len(short)] if at + len(short) < len(long) else " "
