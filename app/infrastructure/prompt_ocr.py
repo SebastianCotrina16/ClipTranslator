@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import logging
 import subprocess
+from collections import deque
 from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+import cv2
 import httpx
 import numpy as np
 
@@ -55,6 +57,10 @@ EAST_ASIAN_READER = "PP-OCRv6_rec_small"
 EAST_ASIAN_SCORE = 0.8
 SINGLE_LETTER_SCORE = 0.95
 TITLE_AREA = 0.45
+SURE_SCORE = 0.95
+REMEMBERED_LINES = 40
+MAX_LINE_CHANGE = 24.0
+CHANGE_AREA = (5, 5)
 
 
 class OcrModelError(RuntimeError):
@@ -117,6 +123,12 @@ def layout_from(listed: list[tuple[Box, str]]) -> dict[str, Any] | None:
     if album is None or players is None:
         return None
     return {"left": int(players[2]), "title": album}
+
+
+def same_picture(first: np.ndarray, second: np.ndarray) -> bool:
+    if first.shape != second.shape:
+        return False
+    return bool(cv2.blur(cv2.absdiff(first, second), CHANGE_AREA).max() <= MAX_LINE_CHANGE)
 
 
 def on_light_card(image: np.ndarray, box: Box) -> bool:
@@ -189,6 +201,7 @@ class PromptScanner:
         self._detector: Any = None
         self._reader: Any = None
         self._east_asian_reader: Any = None
+        self._remembered: deque[tuple[np.ndarray, str]] = deque(maxlen=REMEMBERED_LINES)
 
     def prepare(self, progress: FractionCallback | None = None) -> None:
         if not ocr_models_ready(self.models_dir):
@@ -319,11 +332,19 @@ class PromptScanner:
         crop = crop_of(image, box)
         if crop.size == 0:
             return ""
-        east_asian = self._read_east_asian(crop)
-        if east_asian:
-            return east_asian
+        for picture, text in self._remembered:
+            if same_picture(picture, crop):
+                return text
+        text = self._read_picture(reader, crop)
+        self._remembered.appendleft((crop.copy(), text))
+        return text
+
+    def _read_picture(self, reader: Any, crop: np.ndarray) -> str:
         result = reader(crop, use_det=False, use_cls=False, use_rec=True)
-        return result.txts[0] if result.txts else ""
+        text = result.txts[0] if result.txts else ""
+        if is_readable(text) and result.scores[0] >= SURE_SCORE:
+            return text
+        return self._read_east_asian(crop) or text
 
     def _read_album(
         self, frame: np.ndarray, index: int, layout: dict[str, Any]

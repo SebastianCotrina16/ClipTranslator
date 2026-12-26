@@ -89,6 +89,7 @@ STAGE_LABELS = {
 }
 
 PROMPT_MODEL_SHARE = 0.1
+RETRANSLATE_TEMPERATURE = 0.6
 TRANSCRIBE = "transcribe"
 WHISPER_TRANSLATES = {"hi", "ur"}
 MIXED_WITH_ENGLISH_SHARE = 0.2
@@ -584,6 +585,8 @@ class Pipeline:
         language = self.state.language or "und"
         translation = self.settings.translation
         model = self.services.create_language_model()
+        if hasattr(model, "temperature"):
+            model.temperature = RETRANSLATE_TEMPERATURE
         try:
             for warning in model.prepare():
                 self._warn(warning)

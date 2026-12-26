@@ -7,6 +7,17 @@ from app.domain.models import Word
 
 SENTENCE_END = (".", "!", "?", "…", "。", "！", "？")
 CLAUSE_END = (",", ";", ":", "，", "、", "；", "：")
+FOREIGN_SCRIPTS = (
+    "CYRILLIC",
+    "CJK",
+    "HIRAGANA",
+    "KATAKANA",
+    "HANGUL",
+    "ARABIC",
+    "HEBREW",
+    "DEVANAGARI",
+    "THAI",
+)
 _CLOSING_MARKS = "\"'”»)]"
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
@@ -40,3 +51,7 @@ def normalize_for_comparison(text: str) -> str:
     without_accents = "".join(c for c in decomposed if not unicodedata.combining(c))
     without_punctuation = re.sub(r"[^\w\s]", "", without_accents)
     return collapse_spaces(without_punctuation)
+
+
+def has_foreign_letters(text: str) -> bool:
+    return any(unicodedata.name(character, "").startswith(FOREIGN_SCRIPTS) for character in text)

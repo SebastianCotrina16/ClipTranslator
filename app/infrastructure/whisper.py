@@ -22,7 +22,7 @@ from app.domain.coverage import (
 from app.domain.models import LanguageGuess, Segment, Word
 from app.domain.quality import HallucinationDetector
 from app.domain.second_opinion import doubtful_regions, settle, trusted_by
-from app.infrastructure.gpu import expose_cuda_libraries, whisper_defaults
+from app.infrastructure.gpu import expose_cuda_libraries, free_vram_mb, whisper_defaults
 
 log = logging.getLogger(__name__)
 
@@ -35,6 +35,7 @@ SHORT_REGION_SILENCE_MS = 300
 SHORT_REGION_MAX_SECONDS = 8.0
 SHORT_REGION_PAD_MS = 200
 MAX_RECOVERED_NO_SPEECH = 0.6
+ROOM_FOR_SECOND_MODEL_MB = 6000
 
 
 def quiet_model_downloads() -> None:
@@ -188,12 +189,18 @@ class FasterWhisperTranscriber:
             if not is_model_downloaded(name, self._models_dir):
                 self.last_run["second_model_downloaded"] = True
                 download_whisper_model(name, self._models_dir, report)
-            self.unload()
+            if not self._both_models_fit():
+                self.unload()
             return self._create_model(name)
         except Exception as error:
             log.exception("The second opinion model %s is not available", name)
             self.last_run["second_model_error"] = str(error)
             return None
+
+    def _both_models_fit(self) -> bool:
+        if self.options.device != "cuda":
+            return False
+        return (free_vram_mb() or 0) >= ROOM_FOR_SECOND_MODEL_MB
 
     def _region_by_region(
         self,
@@ -261,7 +268,7 @@ class FasterWhisperTranscriber:
         from faster_whisper import WhisperModel
 
         return WhisperModel(
-            name,
+            downloaded_model_path(name, self._models_dir) or name,
             device=self.options.device,
             compute_type=self.options.compute_type,
             download_root=str(self._models_dir),
@@ -334,15 +341,20 @@ class SileroSpeechDetector:
         return np.concatenate([audio[stamp["start"] : stamp["end"]] for stamp in stamps])
 
 
-def is_model_downloaded(model: str, models_dir: Path) -> bool:
+def downloaded_model_path(model: str, models_dir: Path) -> str | None:
     quiet_model_downloads()
     from faster_whisper.utils import download_model
 
     try:
-        download_model(model, local_files_only=True, cache_dir=str(models_dir))
+        folder = Path(download_model(model, local_files_only=True, cache_dir=str(models_dir)))
     except Exception:
-        return False
-    return True
+        return None
+    complete = (folder / "model.bin").is_file() and (folder / "tokenizer.json").is_file()
+    return str(folder) if complete else None
+
+
+def is_model_downloaded(model: str, models_dir: Path) -> bool:
+    return downloaded_model_path(model, models_dir) is not None
 
 
 WHISPER_FILES = (

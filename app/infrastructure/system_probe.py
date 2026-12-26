@@ -82,6 +82,15 @@ def ollama_executable() -> str | None:
     return str(default) if default.exists() else None
 
 
+def ollama_version(url: str = DEFAULT_OLLAMA_URL) -> str | None:
+    try:
+        response = httpx.get(f"{url.rstrip('/')}/api/version", timeout=3)
+        response.raise_for_status()
+        return str(response.json().get("version", ""))
+    except (httpx.HTTPError, ValueError):
+        return None
+
+
 def ollama_models(url: str = DEFAULT_OLLAMA_URL) -> list[str] | None:
     try:
         response = httpx.get(f"{url.rstrip('/')}/api/tags", timeout=3)

@@ -57,7 +57,9 @@ def build_services(settings: Settings) -> PipelineServices:
         speech_detector=SileroSpeechDetector(),
         subtitle_writer=SubtitleFileWriter(cue_rules_from(settings.subtitles)),
         create_transcriber=create_transcriber,
-        create_language_model=lambda: create_language_model(settings.translation, threads),
+        create_language_model=lambda: create_language_model(
+            settings.translation, threads, settings.performance.low_impact
+        ),
         create_separator=create_separator,
         environment=environment,
         create_prompt_reader=lambda: create_prompt_scanner(models_dir()),

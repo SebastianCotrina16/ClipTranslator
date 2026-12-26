@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -15,12 +16,13 @@ from app.application.ports import (
 )
 from app.domain.languages import english_name
 from app.domain.models import Unit
-from app.domain.text import strip_control_characters
+from app.domain.text import has_foreign_letters, strip_control_characters
 
 log = logging.getLogger(__name__)
 
 MAX_SEGMENT_CHARS = 2000
-ID_FIELD = '"id"'
+LATIN_TARGETS = {"en", "es", "pt", "fr", "de", "it", "nl", "pl", "tr"}
+WRITTEN_LINE = re.compile(r'"\d+"\s*:|"id"\s*:')
 
 
 class Task(StrEnum):
@@ -29,36 +31,25 @@ class Task(StrEnum):
     REVIEW_AND_TRANSLATE = "review_translate"
 
 
-def _response_schema(with_source: bool = False, with_unclear: bool = False) -> dict[str, Any]:
-    properties: dict[str, Any] = {"id": {"type": "integer"}}
-    if with_source:
-        properties["source"] = {"type": "string"}
-    properties["text"] = {"type": "string"}
-    if with_unclear:
-        properties["unclear"] = {"type": "boolean"}
+def _strict_object(properties: dict[str, Any]) -> dict[str, Any]:
     return {
         "type": "object",
-        "properties": {
-            "translations": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": properties,
-                    "required": list(properties),
-                    "additionalProperties": False,
-                },
-            }
-        },
-        "required": ["translations"],
+        "properties": properties,
+        "required": list(properties),
         "additionalProperties": False,
     }
 
 
-RESPONSE_SCHEMAS = {
-    Task.TRANSLATE: _response_schema(),
-    Task.REVIEW: _response_schema(with_unclear=True),
-    Task.REVIEW_AND_TRANSLATE: _response_schema(with_source=True),
-}
+def response_schema(task: Task, ids: list[int]) -> dict[str, Any]:
+    text = {"type": "string"}
+    if task is Task.REVIEW_AND_TRANSLATE:
+        item = _strict_object({"id": {"type": "integer"}, "source": text, "text": text})
+        return _strict_object({"translations": {"type": "array", "items": item}})
+    lines = _strict_object({str(item_id): text for item_id in ids})
+    if task is Task.REVIEW:
+        unclear = {"type": "array", "items": {"type": "integer"}}
+        return _strict_object({"lines": lines, "unclear": unclear})
+    return lines
 
 
 @dataclass(frozen=True)
@@ -79,6 +70,7 @@ class TranslationReport:
     errors: list[str] = field(default_factory=list)
     corrections: dict[int, str] = field(default_factory=dict)
     unclear: list[int] = field(default_factory=list)
+    foreign: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -97,7 +89,11 @@ def build_user_message(
 ) -> str:
     source = english_name(request.source_language)
     target = english_name(request.target_language)
-    answer = '{"translations": [{"id": ..., "text": ...}]}'
+    ids = ", ".join(str(item["id"]) for item in items)
+    closing = (
+        'Answer with one JSON object that maps every id to its translation: {"<id>": '
+        f'"<translation>", ...}}, in {target}, with exactly these ids, in the same order: {ids}.'
+    )
     if request.task is Task.REVIEW:
         target = source
         parts = [
@@ -105,7 +101,11 @@ def build_user_message(
             "translate it."
         ]
         header = "Segments to proofread:\n"
-        answer = '{"translations": [{"id": ..., "text": ..., "unclear": ...}]}'
+        closing = (
+            'Answer with {"lines": {"<id>": "<segment text>", ...}, "unclear": [ids]}: every id '
+            "in the same order with its text, then the ids of the segments that are unclear. "
+            f"Use exactly these ids: {ids}."
+        )
     elif request.task is Task.REVIEW_AND_TRANSLATE:
         parts = [
             f"First proofread this automatic {source} transcript, then translate the "
@@ -115,6 +115,10 @@ def build_user_message(
         answer = (
             '{"translations": [{"id": ..., "source": <corrected ' + source + " segment, "
             'identical if it had no error>, "text": <translation>}]}'
+        )
+        closing = (
+            f"Answer with {answer} in {target}, with exactly these ids, one per segment, in the "
+            f"same order: {ids}."
         )
     else:
         parts = [f"Translate from {source} into {target}."]
@@ -132,11 +136,7 @@ def build_user_message(
             + json.dumps(surrounding, ensure_ascii=False)
         )
     parts.append(header + json.dumps({"segments": items}, ensure_ascii=False))
-    ids = ", ".join(str(item["id"]) for item in items)
-    parts.append(
-        f"Answer with {answer} in {target}, with exactly these ids, one per segment, in the "
-        f"same order: {ids}."
-    )
+    parts.append(closing)
     return "\n\n".join(parts)
 
 
@@ -147,9 +147,25 @@ def _clean(value: Any) -> str | None:
     return cleaned[:MAX_SEGMENT_CHARS] if cleaned else None
 
 
+def _listed(response: Any) -> list[Any] | None:
+    if not isinstance(response, dict):
+        return None
+    if isinstance(response.get("translations"), list):
+        return response["translations"]
+    lines = response.get("lines", response)
+    if not isinstance(lines, dict) or not any(str(key).isdigit() for key in lines):
+        return None
+    marked = response.get("unclear") if lines is not response else None
+    unclear = {item for item in marked if isinstance(item, int)} if marked else set()
+    return [
+        {"id": key, "text": text, "unclear": str(key).isdigit() and int(key) in unclear}
+        for key, text in lines.items()
+    ]
+
+
 def validate_response(expected_ids: list[int], response: Any) -> ValidatedResponse:
-    entries = response.get("translations") if isinstance(response, dict) else None
-    if not isinstance(entries, list):
+    entries = _listed(response)
+    if entries is None:
         return ValidatedResponse({}, list(expected_ids), [])
     expected = set(expected_ids)
     texts: dict[int, str] = {}
@@ -204,6 +220,8 @@ class TranslationService:
         items = [{"id": unit.id, "text": unit.text} for unit in units]
         result: dict[int, str] = {}
         self._whole_transcript_passes(items, request, system_prompt, result, report, progress)
+        for item_id, text in report.foreign.items():
+            result.setdefault(item_id, text)
         self._missing_in_batches(units, request, system_prompt, result, report, progress)
         report.untranslated = [item["id"] for item in items if item["id"] not in result]
         return result, report
@@ -291,9 +309,8 @@ class TranslationService:
         report.requests += 1
         message = build_user_message(items, request, surrounding)
         try:
-            response = self._model.complete(
-                system_prompt, message, RESPONSE_SCHEMAS[request.task], on_text
-            )
+            schema = response_schema(request.task, [item["id"] for item in items])
+            response = self._model.complete(system_prompt, message, schema, on_text)
         except LanguageModelError as error:
             report.errors.append(str(error))
             log.warning("Model request failed: %s", error)
@@ -308,7 +325,21 @@ class TranslationService:
         if request.task is Task.REVIEW_AND_TRANSLATE:
             report.corrections.update(validated.sources)
         report.unclear.extend(validated.unclear)
-        return validated.texts
+        if request.task is Task.REVIEW or request.target_language not in LATIN_TARGETS:
+            return validated.texts
+        return self._without_foreign_letters(validated.texts, report)
+
+    @staticmethod
+    def _without_foreign_letters(
+        texts: dict[int, str], report: TranslationReport
+    ) -> dict[int, str]:
+        accepted: dict[int, str] = {}
+        for item_id, text in texts.items():
+            if has_foreign_letters(text) and item_id not in report.foreign:
+                report.foreign[item_id] = text
+            else:
+                accepted[item_id] = text
+        return accepted
 
 
 def line_counter(progress: FractionCallback | None, done: int, total: int) -> TextCallback | None:
@@ -320,7 +351,7 @@ def line_counter(progress: FractionCallback | None, done: int, total: int) -> Te
     def on_text(piece: str) -> None:
         nonlocal text, reported
         text += piece
-        written = max(text.count(ID_FIELD) - 1, 0)
+        written = max(len(WRITTEN_LINE.findall(text)) - 1, 0)
         if written > reported:
             reported = written
             progress(min(done + written, total) / total)

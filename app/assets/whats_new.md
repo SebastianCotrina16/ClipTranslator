@@ -1,3 +1,10 @@
+## 1.8.0
+
+- **Much faster reviewing and translating** on GPUs with little memory, with the same model. It also leaves more GPU memory free for your games, OBS and browser.
+- **Faster video export with translated prompts,** and the colors of the video no longer change.
+- Translations no longer mix letters from another alphabet, and translating the same clip twice gives the same result.
+- **Retranslate** now gives you a different version of the line.
+
 ## 1.7.3
 
 - **Japanese prompts:** "Translate the prompts on screen" now works on Japanese Gartic Phone albums. Nothing extra to download.

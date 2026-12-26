@@ -4,7 +4,7 @@ import json
 from collections.abc import Iterable
 
 from app.application.ports import LanguageModel
-from app.application.translation import RESPONSE_SCHEMAS, Task, validate_response
+from app.application.translation import Task, response_schema, validate_response
 from app.domain.languages import english_name
 from app.domain.models import Cue
 from app.domain.names import NameFixer
@@ -45,8 +45,8 @@ def build_request(prompts: list[tuple[str, str]], target_language: str) -> str:
             '"said_around_it" is what the players said while the prompt was on screen. Use it '
             "only to understand ambiguous words; do NOT translate it.",
             "Prompts:\n" + json.dumps({"prompts": items}, ensure_ascii=False),
-            f'Answer with {{"translations": [{{"id": ..., "text": ...}}]}} in {target}, with '
-            f"exactly these ids: {ids}.",
+            'Answer with one JSON object that maps every id to its translation: {"<id>": '
+            f'"<translation>", ...}}, in {target}, with exactly these ids: {ids}.',
         ]
     )
 
@@ -67,7 +67,9 @@ def translate_prompts(
         return {}
     prompts = [(found[key][0], spoken_around(cues, found[key][1])) for key in complete]
     answer = model.complete(
-        system_prompt, build_request(prompts, target_language), RESPONSE_SCHEMAS[Task.TRANSLATE]
+        system_prompt,
+        build_request(prompts, target_language),
+        response_schema(Task.TRANSLATE, list(range(len(complete)))),
     )
     texts = validate_response(list(range(len(complete))), answer).texts
     translations: dict[str, str] = {}

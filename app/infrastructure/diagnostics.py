@@ -16,7 +16,7 @@ from app.domain.models import Cue
 from app.domain.subtitle_formats import timestamp
 from app.infrastructure.github_releases import installed_version
 from app.infrastructure.gpu import detect_gpu, free_vram_mb
-from app.infrastructure.system_probe import cpu_name, ollama_models, total_ram_gb
+from app.infrastructure.system_probe import cpu_name, ollama_models, ollama_version, total_ram_gb
 
 RECENT_RUNS = 20
 MIN_USER_NAME_LENGTH = 3
@@ -102,6 +102,7 @@ def system_summary(settings: Settings) -> str:
         f"RAM: {total_ram_gb():.0f} GB",
         f"GPU: {json.dumps(asdict(gpu)) if gpu else 'none detected'}",
         f"Free VRAM now: {free_vram_mb()} MB",
+        f"Ollama version: {ollama_version(settings.translation.ollama_url)}",
         f"Ollama models: {', '.join(models) if models is not None else 'Ollama not reachable'}",
     ]
     return "\n".join(lines)

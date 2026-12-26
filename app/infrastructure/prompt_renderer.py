@@ -16,6 +16,7 @@ FONT_WEIGHT = 700
 SEARCH = 160
 NEAR_SEARCH = 24
 MAX_DIFF = 14.0
+ROUNDING = 0.01
 TRACK_SECONDS = 1.0
 MAX_SPOTS = 6
 SAME_SPOT = 10
@@ -58,10 +59,16 @@ def search(frame: np.ndarray, box: tuple[int, int, int, int], template: np.ndarr
     if strip.shape[0] < height or strip.shape[1] < width:
         return None
     windows = sliding_window_view(strip, (height, width))[:, 0]
-    scores = np.abs(windows - template).mean(axis=(1, 2))
-    best = int(np.argmin(scores))
-    if scores[best] > MAX_DIFF:
+    rows = sliding_window_view(strip.mean(axis=1, dtype=np.float64), height)
+    least = np.abs(rows - template.mean(axis=1, dtype=np.float64)).mean(axis=1)
+    possible = np.flatnonzero(least <= MAX_DIFF + ROUNDING)
+    if len(possible) == 0:
         return None
+    scores = np.abs(windows[possible] - template).mean(axis=(1, 2))
+    closest = int(np.argmin(scores))
+    if scores[closest] > MAX_DIFF:
+        return None
+    best = int(possible[closest])
     shift = top + best - y0
     return (x0, y0 + shift, x1, y1 + shift)
 

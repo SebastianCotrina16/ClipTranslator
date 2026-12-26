@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import re
 import subprocess
 import time
 from collections.abc import Callable
@@ -14,6 +15,7 @@ import httpx
 from app.application.ports import LanguageModelError, TextCallback
 from app.application.setup_advisor import translation_model_size
 from app.infrastructure.gpu import free_vram_mb
+from app.infrastructure.llm.gpu_layers import MB, ModelShape, layers_that_fit
 from app.infrastructure.llm.http import (
     ERROR_BODY_PREVIEW,
     parse_json_object,
@@ -28,6 +30,11 @@ OLLAMA_DOWNLOAD_URL = "https://ollama.com/download"
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 STARTUP_SECONDS = 30.0
 STARTUP_POLL_SECONDS = 0.5
+TEXT_ONLY_NAMESPACE = "cliptranslator"
+MODEL_BLOB = re.compile(r"^FROM .*sha256-([0-9a-f]{64})", re.MULTILINE)
+RESERVED_VRAM_MB = 700
+SMALL_RESERVE_MB = 350
+DRAFT_TOKENS = 3
 VRAM_HEADROOM = 1.1
 MIN_CONTEXT = 4096
 MAX_CONTEXT = 65536
@@ -89,8 +96,9 @@ class OllamaModel:
         self,
         model: str,
         url: str = "http://127.0.0.1:11434",
-        temperature: float = 0.3,
+        temperature: float = 0.0,
         cpu_threads: int | None = None,
+        reserved_vram_mb: int = RESERVED_VRAM_MB,
     ) -> None:
         self.model = model
         self.url = validated_base_url(url, require_tls_for_remote=False)
@@ -99,6 +107,11 @@ class OllamaModel:
         self._client = httpx.Client(timeout=httpx.Timeout(1800.0, connect=10.0))
         self._context = 0
         self._timings = empty_timings()
+        self._reserved_vram_mb = reserved_vram_mb
+        self._runs_as = model
+        self._shape: ModelShape | None = None
+        self._free_mb: float | None = None
+        self._draft_tokens = DRAFT_TOKENS
 
     @property
     def description(self) -> str:
@@ -126,7 +139,7 @@ class OllamaModel:
         except httpx.HTTPError:
             return False
         names = {entry.get("name") for entry in response.json().get("models", [])}
-        return self.model in names or f"{self.model}:latest" in names
+        return self._runs_as in names or f"{self._runs_as}:latest" in names
 
     def is_local(self) -> bool:
         return urlparse(self.url).hostname in LOCAL_HOSTS
@@ -156,9 +169,54 @@ class OllamaModel:
                 f"Ollama is not responding. Open it (or install it from {OLLAMA_DOWNLOAD_URL}) "
                 "or choose API translation in Settings."
             )
-        warnings = [] if self.is_loaded() else self._vram_warnings()
         self.pull(progress)
-        return warnings
+        self._use_text_only_version()
+        if self.is_loaded():
+            return []
+        self._free_mb = free_vram_mb()
+        return self._vram_warnings()
+
+    def _use_text_only_version(self) -> None:
+        try:
+            self._runs_as, self._shape = self._text_only_version()
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
+            log.info("Using %s as it is: %s", self.model, error)
+            self._runs_as, self._shape = self.model, None
+
+    def _text_only_version(self) -> tuple[str, ModelShape | None]:
+        details = self._show(self.model)
+        blobs = MODEL_BLOB.findall(details.get("modelfile", ""))
+        if len(blobs) != 2 or "projector_info" not in details or not details.get("renderer"):
+            return self.model, None
+        name = f"{TEXT_ONLY_NAMESPACE}/{self.model.rsplit('/', 1)[-1]}"
+        sizes = self._sizes()
+        if name not in sizes or MODEL_BLOB.findall(self._show(name)["modelfile"]) != blobs[:1]:
+            request = {"model": name, "files": {"model.gguf": f"sha256:{blobs[0]}"}}
+            request |= {key: details[key] for key in ("template", "renderer", "parser")}
+            self._client.post(
+                f"{self.url}/api/create", json=request | {"stream": False}
+            ).raise_for_status()
+            sizes = self._sizes()
+        info = details["model_info"]
+        blocks = int(info[f"{info['general.architecture']}.block_count"])
+        return name, ModelShape(sizes[name] / MB, blocks)
+
+    def _show(self, name: str) -> dict[str, Any]:
+        response = self._client.post(f"{self.url}/api/show", json={"model": name})
+        response.raise_for_status()
+        return response.json()
+
+    def _sizes(self) -> dict[str, int]:
+        response = self._client.get(f"{self.url}/api/tags", timeout=10)
+        response.raise_for_status()
+        return {entry["name"]: entry["size"] for entry in response.json().get("models", [])}
+
+    def _gpu_layers(self) -> int | None:
+        if self._shape is None or self._free_mb is None:
+            return None
+        if self._shape.needed_mb(self._context) + self._reserved_vram_mb <= self._free_mb:
+            return None
+        return layers_that_fit(self._shape, self._free_mb, self._reserved_vram_mb, self._context)
 
     def pull(self, progress: Callable[[float, str], None] | None = None) -> None:
         wanted = self.model if ":" in self.model else f"{self.model}:latest"
@@ -198,8 +256,13 @@ class OllamaModel:
         }
         if self.cpu_threads:
             options["num_thread"] = self.cpu_threads
+        layers = self._gpu_layers()
+        if layers is not None:
+            options["num_gpu"] = layers
+        if self._shape is not None and self._draft_tokens:
+            options["draft_num_predict"] = self._draft_tokens
         payload: dict[str, Any] = {
-            "model": self.model,
+            "model": self._runs_as,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -212,9 +275,13 @@ class OllamaModel:
         try:
             data = self._stream_chat(payload, on_text)
         except LanguageModelError as error:
-            if "think" not in str(error):
+            if "think" in str(error):
+                payload.pop("think")
+            elif options.pop("draft_num_predict", None):
+                log.warning("Retrying without speculative decoding: %s", error)
+                self._draft_tokens = 0
+            else:
                 raise
-            payload.pop("think")
             data = self._stream_chat(payload, on_text)
         self._record(data)
         return parse_json_object(data["message"]["content"])
@@ -247,7 +314,9 @@ class OllamaModel:
 
     def take_timings(self) -> dict[str, float]:
         taken, self._timings = self._timings, empty_timings()
-        return {name: round(value, 2) for name, value in taken.items()}
+        layers = self._gpu_layers()
+        placed = {} if layers is None else {"gpu_layers": layers}
+        return {name: round(value, 2) for name, value in taken.items()} | placed
 
     def _record(self, data: dict[str, Any]) -> None:
         self._timings["requests"] += 1
@@ -259,17 +328,20 @@ class OllamaModel:
         self._context = 0
         with contextlib.suppress(httpx.HTTPError):
             self._client.post(
-                f"{self.url}/api/generate", json={"model": self.model, "keep_alive": 0}
+                f"{self.url}/api/generate", json={"model": self._runs_as, "keep_alive": 0}
             )
 
     def _vram_warnings(self) -> list[str]:
         size = translation_model_size(self.model)
-        free = free_vram_mb()
-        if size is None or free is None or free / 1024 >= size * VRAM_HEADROOM:
+        free = self._free_mb
+        needed = size * VRAM_HEADROOM if size else None
+        if self._shape is not None:
+            needed = (self._shape.needed_mb(MIN_CONTEXT) + self._reserved_vram_mb) / 1024
+        if needed is None or free is None or free / 1024 >= needed:
             return []
         return [
             f"Only {free / 1024:.1f} GB free on the GPU and {self.model} needs about "
-            f"{size * VRAM_HEADROOM:.0f} GB: part of it will run on the CPU and translation "
+            f"{needed:.1f} GB: part of it will run on the CPU and translation "
             "will be much slower. Close programs using the GPU (games, OBS, "
             "hardware-accelerated browsers) or choose a smaller model."
         ]

@@ -303,3 +303,19 @@ def test_the_japanese_reader_only_wins_when_it_is_sure(
     scanner._detector = scanner._reader = FakeLineReader("лиса", 0.9)
     scanner._east_asian_reader = FakeLineReader(east_asian, score)
     assert scanner._read_line(np.zeros((40, 200, 3), np.uint8), (0, 0, 200, 40)) == expected
+
+
+def test_a_prompt_that_did_not_change_is_read_once(tmp_path: Path) -> None:
+    scanner = PromptScanner(tmp_path, use_gpu=False)
+    reads: list[int] = []
+    scanner._detector = scanner._reader = FakeLineReader("лиса", 0.99)
+    scanner._read_picture = lambda reader, crop: reads.append(1) or "лиса"
+    image, _ = album_frame("Fox")
+    noisy = np.clip(image.astype(int) + 2, 0, 255).astype(np.uint8)
+    other, _ = album_frame("Fix")
+    box = (900, 300, 1180, 370)
+    for frame in (image, noisy, image):
+        assert scanner._read_line(frame, box) == "лиса"
+    assert len(reads) == 1
+    scanner._read_line(other, box)
+    assert len(reads) == 2

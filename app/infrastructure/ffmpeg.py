@@ -6,9 +6,11 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from collections.abc import Callable
 from functools import cache, lru_cache
 from pathlib import Path
+from queue import Queue
 
 import numpy as np
 import soundfile as sf
@@ -99,6 +101,12 @@ PREVIEW_SECONDS = 60.0
 AUDIO_ONLY_SUFFIXES = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus"}
 PROGRESS_KEYS = ("out_time_us=", "out_time_ms=")
 REENCODE = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium"]
+FRAMES_AHEAD = 4
+DECODE_FLAGS = "neighbor+accurate_rnd+full_chroma_int"
+ENCODE_FLAGS = "area+accurate_rnd+full_chroma_inp"
+HD_HEIGHT = 720
+COLOR_SPACE = re.compile(r"Video:[^\n]*?\b(bt709|smpte170m|bt470bg|bt2020nc)\b")
+FULL_RANGE = re.compile(r"Video:[^\n]*?\((?:pc|[^)]*\bpc\b)[,)]")
 CLEAN_AUDIO = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
 PREVIEW_AUDIO_SECONDS = 10.0
 LOUDNESS_RATE = 8_000
@@ -137,6 +145,23 @@ def video_info(media: Path) -> tuple[int, int, float, float]:
         float(rate.group(1)),
         hours * 3600 + minutes * 60 + seconds,
     )
+
+
+def color_options(media: Path, height: int) -> tuple[str, str, list[str]]:
+    command = [ffmpeg_executable(), "-hide_banner", "-i", str(media)]
+    details = run_hidden(
+        command, capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
+    found = COLOR_SPACE.search(details.stderr or "")
+    space = found.group(1) if found else ("bt709" if height >= HD_HEIGHT else "smpte170m")
+    source = "pc" if FULL_RANGE.search(details.stderr or "") else "tv"
+    matrix = "bt2020" if space == "bt2020nc" else space
+    decode = f"scale=in_color_matrix={matrix}:in_range={source}:flags={DECODE_FLAGS}"
+    encode = f"scale=out_color_matrix={matrix}:out_range=tv:flags={ENCODE_FLAGS}"
+    labels = ["-colorspace", space, "-color_range", "tv"]
+    if space == "bt709":
+        labels += ["-color_primaries", "bt709", "-color_trc", "bt709"]
+    return decode, encode, labels
 
 
 def has_video(media: Path) -> bool:
@@ -213,14 +238,14 @@ def _render_frames(
     width, height, fps, duration = video_info(media)
     total = max(int(duration * fps), 1)
     reader_command = [ffmpeg_executable(), "-v", "error", "-i", str(media), "-f", "rawvideo"]
-    reader_command += ["-pix_fmt", "bgr24", "-"]
+    decode, encode, labels = color_options(media, height)
+    reader_command += ["-vf", decode, "-pix_fmt", "bgr24", "-"]
     writer_command = [ffmpeg_executable(), "-hide_banner", "-loglevel", "error", "-y"]
     writer_command += ["-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}"]
     writer_command += ["-r", f"{fps}", "-i", "-", "-i", str(audio or media), "-map", "0:v:0"]
     writer_command += ["-map", "1:a:0?"]
-    if subtitles is not None:
-        writer_command += ["-vf", subtitle_filter(*subtitles)]
-    writer_command += REENCODE
+    filters = [encode] if subtitles is None else [subtitle_filter(*subtitles), encode]
+    writer_command += ["-vf", ",".join(filters), *REENCODE, *labels]
     if audio is not None or audio_filter:
         writer_command += ["-af", audio_filter] if audio_filter else []
         writer_command += CLEAN_AUDIO
@@ -235,23 +260,32 @@ def _render_frames(
         writer = subprocess.Popen(
             writer_command, stdin=subprocess.PIPE, stderr=errors, creationflags=HIDDEN_WINDOW
         )
+        decoded: Queue[bytearray | None] = Queue(FRAMES_AHEAD)
+        drawn: Queue[bytearray | None] = Queue(FRAMES_AHEAD)
+        feeding = threading.Thread(target=_feed_frames, args=(reader, size, decoded), daemon=True)
+        storing = threading.Thread(target=_store_frames, args=(writer, drawn), daemon=True)
+        feeding.start()
+        storing.start()
         index = 0
         try:
-            while reader.stdout is not None and writer.stdin is not None:
-                raw = reader.stdout.read(size)
-                if len(raw) < size:
+            while writer.poll() is None:
+                raw = decoded.get()
+                if raw is None:
                     break
-                frame = np.frombuffer(raw, np.uint8).reshape(height, width, 3).copy()
-                frame_filter(index, frame)
-                writer.stdin.write(frame.tobytes())
+                frame_filter(index, np.frombuffer(raw, np.uint8).reshape(height, width, 3))
+                drawn.put(raw)
                 index += 1
                 if progress and index % 10 == 0:
                     progress(min(index / total, 1.0))
-        except BrokenPipeError:
-            pass
         finally:
             reader.kill()
+            while feeding.is_alive():
+                if not decoded.empty():
+                    decoded.get_nowait()
+                feeding.join(0.01)
             reader.wait()
+            drawn.put(None)
+            storing.join()
             if writer.stdin is not None:
                 writer.stdin.close()
             writer.wait()
@@ -262,6 +296,32 @@ def _render_frames(
     if progress:
         progress(1.0)
     return output
+
+
+def _feed_frames(reader: subprocess.Popen, size: int, decoded: Queue[bytearray | None]) -> None:
+    stream = reader.stdout
+    while stream is not None:
+        raw = bytearray(size)
+        view, filled = memoryview(raw), 0
+        while filled < size:
+            count = stream.readinto(view[filled:])
+            if not count:
+                break
+            filled += count
+        if filled < size:
+            break
+        decoded.put(raw)
+    decoded.put(None)
+
+
+def _store_frames(writer: subprocess.Popen, drawn: Queue[bytearray | None]) -> None:
+    working = writer.stdin is not None
+    while (raw := drawn.get()) is not None:
+        if working:
+            try:
+                writer.stdin.write(raw)
+            except OSError:
+                working = False
 
 
 def loudness_filter(source: Path, leveling: Leveling) -> str:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -27,6 +28,7 @@ from app.domain.quality import HallucinationDetector
 from app.domain.second_opinion import doubtful_regions, settle
 from app.domain.segmentation import SegmentationRules, UnitBuilder
 from app.domain.subtitles import CueBuilder
+from app.infrastructure import whisper
 from app.presentation.gui.cue_table import Column, CueTableModel
 from app.presentation.gui.versions_dialog import VersionsDialog
 from tests.builders import make_segment, make_unit
@@ -173,3 +175,20 @@ def test_versions_dialog_starts_on_the_current_version(qt_app: QApplication) -> 
     dialog = VersionsDialog(cue)
     assert dialog.chosen().source == "large-v2"
     dialog.reject()
+
+
+@pytest.mark.parametrize(
+    ("free", "device", "kept"),
+    [(12000, "cuda", True), (3000, "cuda", False), (None, "cuda", False), (12000, "cpu", False)],
+)
+def test_the_first_model_stays_loaded_only_when_both_fit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, free: int | None, device: str, kept: bool
+) -> None:
+    monkeypatch.setattr(whisper, "free_vram_mb", lambda: free)
+    monkeypatch.setattr(whisper, "is_model_downloaded", lambda name, folder: True)
+    options = whisper.WhisperOptions("large-v3", device, "int8")
+    transcriber = whisper.FasterWhisperTranscriber(options, tmp_path)
+    monkeypatch.setattr(transcriber, "_create_model", lambda name: name)
+    first = transcriber._loaded_model()
+    assert transcriber._second_model(None) == "large-v2"
+    assert (transcriber._model is first) is kept

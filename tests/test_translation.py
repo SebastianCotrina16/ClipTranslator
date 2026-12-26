@@ -12,9 +12,11 @@ from app.application.translation import (
     TranslationService,
     build_user_message,
     line_counter,
+    response_schema,
     validate_response,
 )
 from app.domain.models import Unit
+from app.domain.text import has_foreign_letters
 
 SPANISH_TO_ENGLISH = Request(Task.TRANSLATE, "es", "en")
 
@@ -191,15 +193,10 @@ class FlaggingModel:
     def complete(
         self, system: str, user: str, schema: dict[str, Any], on_text: Any = None
     ) -> dict[str, Any]:
-        assert "unclear" in schema["properties"]["translations"]["items"]["properties"]
-        assert '"unclear": ...' in user
-        return {
-            "translations": [
-                {"id": 0, "text": "line 0", "unclear": False},
-                {"id": 1, "text": "line 1", "unclear": True},
-                {"id": 2, "text": "line 2", "unclear": "yes"},
-            ]
-        }
+        assert schema["properties"]["lines"]["required"] == ["0", "1", "2"]
+        assert '"unclear": [ids]' in user
+        lines = {"0": "line 0", "1": "line 1", "2": "line 2"}
+        return {"lines": lines, "unclear": [1, 9, "2"]}
 
 
 def test_review_reports_the_segments_marked_unclear() -> None:
@@ -218,11 +215,44 @@ def test_progress_moves_while_the_model_writes_each_line() -> None:
     counter = line_counter(seen.append, 2, 10)
     assert counter is not None
     for piece in [
-        '{"translations": [{"id": 4, "te',
-        'xt": "a"}, {"id',
-        '": 5, "text": "b"}, ',
-        '{"id": 6',
+        '{"lines": {"4": "a", "',
+        '5": "b", ',
+        '"6": ',
     ]:
         counter(piece)
     assert seen == [0.3, 0.4]
     assert line_counter(None, 0, 10) is None
+
+
+def test_short_answers_are_read_by_id() -> None:
+    result = validate_response([0, 1, 2], {"0": "a", "1": " ", "7": "x", "2": "c"})
+    assert (result.texts, result.missing, result.unexpected) == ({0: "a", 2: "c"}, [1], [7])
+    assert validate_response([0], {"nope": "x"}).missing == [0]
+
+
+def test_every_line_must_be_answered_in_order() -> None:
+    schema = response_schema(Task.TRANSLATE, [3, 4, 10])
+    assert schema["required"] == ["3", "4", "10"] and not schema["additionalProperties"]
+
+
+class ForeignModel(ScriptedModel):
+    def complete(
+        self, system: str, user: str, schema: dict[str, Any], on_text: Any = None
+    ) -> dict[str, Any]:
+        ids = requested_ids(user)
+        self.requests.append(ids)
+        stuck = "Look, Arбуz" if 1 in ids else ""
+        first = len(self.requests) == 1
+        return {str(i): stuck if i == 1 else ("Кот" if first and i == 2 else f"t{i}") for i in ids}
+
+
+def test_letters_from_another_alphabet_are_asked_again_once() -> None:
+    model = ForeignModel([])
+    result, _ = TranslationService(model).run(units(3), Request(Task.TRANSLATE, "ru", "en"), "s")
+    assert model.requests == [[0, 1, 2], [1, 2]]
+    assert result == {0: "t0", 1: "Look, Arбуz", 2: "t2"}
+
+
+def test_accents_and_symbols_are_not_foreign_letters() -> None:
+    assert not has_foreign_letters("¡Ñandú, 1.ª façade — œuvre! 😀")
+    assert has_foreign_letters("Arбуz") and has_foreign_letters("猫 cat")

@@ -4,6 +4,7 @@ import os
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 from PySide6.QtWidgets import QApplication, QDialogButtonBox
 
@@ -16,6 +17,7 @@ from app.domain.subtitle_style import (
     ass_color,
     force_style,
 )
+from app.infrastructure import ffmpeg
 from app.infrastructure.ffmpeg import (
     ffmpeg_executable,
     loudest_moment,
@@ -248,3 +250,44 @@ def test_dialog_returns_the_chosen_leveling(qt_app: QApplication, sample_video: 
     dialog._level.setChecked(False)
     assert not dialog._level_box.isEnabled()
     dialog.reject()
+
+
+@pytest.mark.parametrize(
+    ("details", "height", "matrix", "source"),
+    [
+        ("yuv420p(tv, bt709, progressive), 1920x1080", 1080, "bt709", "tv"),
+        ("yuvj420p(pc, smpte170m), 640x480", 480, "smpte170m", "pc"),
+        ("yuv420p, 1920x1080", 1080, "bt709", "tv"),
+        ("yuv420p, 640x480", 480, "smpte170m", "tv"),
+    ],
+)
+def test_exported_frames_keep_the_colors_of_the_clip(
+    monkeypatch: pytest.MonkeyPatch, details: str, height: int, matrix: str, source: str
+) -> None:
+    report = subprocess.CompletedProcess(
+        [], 1, "", f"  Stream #0:0: Video: h264, {details}, 30 fps"
+    )
+    monkeypatch.setattr(ffmpeg, "run_hidden", lambda *args, **kwargs: report)
+    decode, encode, labels = ffmpeg.color_options(Path("clip.mp4"), height)
+    assert f"in_color_matrix={matrix}:in_range={source}" in decode
+    assert f"out_color_matrix={matrix}" in encode
+    assert labels[:2] == ["-colorspace", matrix]
+
+
+def test_a_clip_keeps_its_colors_through_the_frame_export(tmp_path: Path) -> None:
+    source, output = tmp_path / "source.mp4", tmp_path / "output.mp4"
+    colors = "testsrc2=s=1280x720:r=10:d=1,format=yuv420p"
+    labels = ["-colorspace", "bt709", "-color_range", "tv", "-crf", "10"]
+    ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", colors, "-c:v", "libx264", *labels, str(source)])
+    ffmpeg.render_video(source, output, frame_filter=lambda index, frame: None)
+
+    def planes(path: Path) -> np.ndarray:
+        command = [ffmpeg.ffmpeg_executable(), "-v", "error", "-i", str(path)]
+        command += ["-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]
+        raw = subprocess.run(command, capture_output=True, check=True).stdout
+        return np.frombuffer(raw, np.uint8).reshape(10, -1).astype(int)
+
+    before, after = planes(source), planes(output)
+    luma = 1280 * 720
+    assert abs((after - before)[:, :luma].mean()) < 0.5
+    assert np.abs((after - before)[:, luma:]).mean() < 1.5
