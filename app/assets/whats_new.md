@@ -1,3 +1,9 @@
+## 1.9.0
+
+- **Only transcribe, don't translate:** a new option under **To**. The app writes what is said in the language of the clip and skips the AI review and the translation, so it finishes much sooner. It does not need Ollama.
+- You can type your own translation next to each line, or select a line and click **Translate line** to translate just that one. If you leave the translation empty, the original text is exported.
+- Changed your mind? Turn the option off and generate again: the transcription is reused.
+
 ## 1.8.2
 
 - Fixed: if the translation model was still loaded from before, the app could use too much of your GPU memory. The limit now always applies.

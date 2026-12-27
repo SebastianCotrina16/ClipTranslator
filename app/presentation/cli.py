@@ -38,6 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("media", type=Path, help="Video or audio file")
     parser.add_argument("-l", "--language", help="Source language (en, pt, ja...)")
     parser.add_argument("-t", "--to", dest="target", help="Target language (es, en, pt...)")
+    parser.add_argument(
+        "--transcribe-only", action="store_true", help="Write what is said, without translating it"
+    )
     parser.add_argument("-c", "--context", default="", help="What happens in the clip")
     parser.add_argument("--prompt", help="Names Whisper should spell correctly")
     parser.add_argument("-o", "--out-dir", type=Path, help="Output folder")
@@ -72,6 +75,8 @@ def apply_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
         settings.translation.ollama_model = args.ollama_model
     if args.target:
         settings.translation.target_language = parse_language_code(args.target)
+    if args.transcribe_only:
+        settings.translation.transcribe_only = True
     return settings
 
 

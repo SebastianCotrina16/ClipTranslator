@@ -37,6 +37,7 @@ Clone the repository and double-click `ClipTranslator.bat`. It installs everythi
 1. Drop videos or a whole folder into the **Clips** list, or use **Add files** / **Add folder**.
 2. Choose the source language (or leave it on automatic detection) and the target language.
 3. Optionally add some context about the clip to improve the translation. In **Names**, list the players' names separated by commas so they are always spelled right (Gevo is always included).
+   To get only the text in the language of the clip, turn on **Only transcribe, don't translate**. It is much faster and does not need Ollama. You can type your own translation next to each line, or translate a single line with **Translate line**.
 4. Click **Generate subtitles** for the selected clip, or **Process all** to subtitle and export every clip in the list.
 5. Review the result: click a line to jump to that moment in the player. Double-click any text or time to edit it, move lines **Earlier** or **Later**, and undo with **Ctrl+Z**. When two models heard a part differently, click **Versions** to compare them and pick the one that makes sense. Edits are saved automatically.
 6. Click **Export subtitles** to save the translated `.srt` next to the video, ready to import into CapCut, Premiere or DaVinci Resolve as its own subtitle layer. Or click **Export video** to get a copy of the video where you choose:
@@ -65,6 +66,7 @@ Useful options:
 |---|---|
 | `--to en` | Target language |
 | `--language pt` | Source language (skips detection) |
+| `--transcribe-only` | Write what is said, without translating it |
 | `-c "..."` | Context about the clip to improve the translation |
 | `--vtt` | Also export `.vtt` |
 | `--burn` | Create a video with burned-in subtitles |
@@ -75,7 +77,7 @@ Run `--help` to see every option.
 
 Next to the video:
 
-- `video.<target>.srt`: translated subtitles (**Export subtitles**).
+- `video.<target>.srt`: translated subtitles (**Export subtitles**). With **Only transcribe**, it is `video.<source>.srt` unless you add a translation.
 - `video.subtitled.mp4`, `video.no-music.mp4` or `video.subtitled.no-music.mp4` (**Export video**).
 
 The command line also writes `video.<source>.srt` (original), `video.bilingual.srt` (both languages) and `video.transcript.txt` (easy-to-read transcript).

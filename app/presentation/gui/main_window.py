@@ -136,6 +136,7 @@ class MainWindow(QMainWindow):
         self._report_button = icon_button("Report a problem", "report", "ghost")
         self._source = QComboBox()
         self._target = QComboBox()
+        self._transcribe_only = QCheckBox("Only transcribe, don't translate")
         self._context = QLineEdit()
         self._names = QLineEdit()
         self._fixes_button = icon_button("Remembered fixes", "check", "ghost")
@@ -253,6 +254,11 @@ class MainWindow(QMainWindow):
         self._shift.setValue(DEFAULT_SHIFT_SECONDS)
         self._shift.setFixedWidth(96)
         tips = {
+            self._transcribe_only: (
+                "Much faster: writes what is said in the language of the clip and skips the "
+                "AI review and the translation. You can type your own translation next to "
+                "each line, or select a line and click Translate line."
+            ),
             self._undo_button: "Undo (Ctrl+Z)",
             self._redo_button: "Redo (Ctrl+Y)",
             self._shift: "How far to move the subtitles",
@@ -319,6 +325,7 @@ class MainWindow(QMainWindow):
         options.setVerticalSpacing(10)
         options.addRow("From", self._source)
         options.addRow("To", self._target)
+        options.addRow("", self._transcribe_only)
         options.addRow("Context", self._context)
         options.addRow("Names", self._names)
         options.addRow("", self._fixes_button)
@@ -393,6 +400,7 @@ class MainWindow(QMainWindow):
         if self._target.findData(current) < 0:
             self._target.addItem(language_name(current), current)
         self._target.setCurrentIndex(self._target.findData(current))
+        self._transcribe_only.setChecked(self._settings.translation.transcribe_only)
 
     def _connect_signals(self) -> None:
         self._clips.paths_dropped.connect(self.add_media)
@@ -405,6 +413,7 @@ class MainWindow(QMainWindow):
         self._report_button.clicked.connect(self._report_problem)
         self._whats_new_button.clicked.connect(self._show_all_notes)
         self._start_button.clicked.connect(self._start)
+        self._transcribe_only.toggled.connect(lambda *_: self._update_buttons())
         self._cancel_button.clicked.connect(self._cancel)
         self._export_button.clicked.connect(self._export)
         self._export_video_button.clicked.connect(self._export_video)
@@ -460,6 +469,7 @@ class MainWindow(QMainWindow):
 
     def _remember_choices(self) -> None:
         self._settings.translation.target_language = self._target.currentData()
+        self._settings.translation.transcribe_only = self._transcribe_only.isChecked()
         self._settings.transcription.names = self._names.text().strip()
         self._store.save(self._settings)
 
@@ -782,7 +792,11 @@ class MainWindow(QMainWindow):
             return
         sample = self._preview_cue()
         seconds = (sample.start + sample.end) / 2 if sample else self._player.position()
-        text = format_for_screen(sample.translation, self._pipeline.cue_rules) if sample else ""
+        text = (
+            format_for_screen(self._pipeline.shown_text(sample), self._pipeline.cue_rules)
+            if sample
+            else ""
+        )
         options = self._ask_video_options(self._pipeline.state.media, seconds, text)
         if options is None:
             return
@@ -808,7 +822,7 @@ class MainWindow(QMainWindow):
         first = self._pipeline.state.media if sample is not None else clips[0]
         seconds = (sample.start + sample.end) / 2 if sample else 0.0
         text = (
-            format_for_screen(sample.translation, self._pipeline.cue_rules)
+            format_for_screen(self._pipeline.shown_text(sample), self._pipeline.cue_rules)
             if sample is not None and self._pipeline is not None
             else ""
         )
@@ -845,12 +859,14 @@ class MainWindow(QMainWindow):
             self._show_saved("Videos saved", outputs)
 
     def _preview_cue(self) -> Cue | None:
+        if self._pipeline is None:
+            return None
+        shown_text = self._pipeline.shown_text
         rows = self._selected_rows()
         cue = self._model.cue_at(rows[0]) if rows else None
-        if cue is not None and cue.translation:
+        if cue is not None and shown_text(cue):
             return cue
-        cues = self._pipeline.state.cues if self._pipeline else []
-        return next((cue for cue in cues if cue.translation), None)
+        return next((cue for cue in self._pipeline.state.cues if shown_text(cue)), None)
 
     def _on_video_exported(self, output: Path) -> None:
         self._files = [output]
@@ -1119,7 +1135,7 @@ class MainWindow(QMainWindow):
         self._start_button.setEnabled(self._media is not None and not running)
         for widget in (
             self._source,
-            self._target,
+            self._transcribe_only,
             self._context,
             self._names,
             self._settings_button,
@@ -1127,6 +1143,12 @@ class MainWindow(QMainWindow):
             self._add_folder_button,
         ):
             widget.setEnabled(not running)
+        self._target.setEnabled(not running and not self._transcribe_only.isChecked())
+        self._retranslate_button.setText(
+            "Translate line"
+            if has_result and self._pipeline.state.transcribed_only
+            else "Retranslate"
+        )
         self._process_all_button.setEnabled(
             not running and bool(self._clips.with_status(ClipStatus.PENDING))
         )

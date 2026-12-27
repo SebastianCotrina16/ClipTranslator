@@ -46,6 +46,7 @@ class TranslationSettings:
     target_language: str = "es"
     review_transcript: bool = True
     merge_review: bool = False
+    transcribe_only: bool = False
 
     def effective_system_prompt(self) -> str:
         return self.system_prompt.strip() or translation_prompt_for(self.target_language)

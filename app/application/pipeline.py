@@ -4,7 +4,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -150,6 +150,7 @@ class RunState:
     backends: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     restored_edits: bool = False
+    transcribed_only: bool = False
 
 
 def cue_rules_from(subtitles: SubtitleSettings) -> CueRules:
@@ -413,7 +414,8 @@ class Pipeline:
         )
         transcriber = self.transcriber
         target = self.settings.translation.target_language
-        task = whisper_task(language, target)
+        only_transcribe = self.settings.translation.transcribe_only
+        task = TRANSCRIBE if only_transcribe else whisper_task(language, target)
 
         def compute_segments() -> list[dict[str, Any]]:
             segments = transcriber.transcribe(
@@ -466,7 +468,7 @@ class Pipeline:
         translation = self.settings.translation
         language = self.state.language or "und"
         units_key = self.state.keys[Stage.UNITS]
-        if not translation.review_transcript or not units:
+        if translation.transcribe_only or not translation.review_transcript or not units:
             self.state.keys[Stage.REVIEW] = units_key + "-skipped"
             return units
         if language != translation.target_language and translation.merge_review:
@@ -511,6 +513,9 @@ class Pipeline:
         units = self.state.units
         language = self.state.language or "und"
         translation = self.settings.translation
+        self.state.transcribed_only = translation.transcribe_only
+        if translation.transcribe_only:
+            return self._keep_transcript(units)
         if language == translation.target_language:
             return self._keep_original_language(units)
         self._release_transcriber()
@@ -592,7 +597,8 @@ class Pipeline:
                 self._warn(warning)
             low, high = max(position - neighbours, 0), min(position + neighbours + 1, len(cues))
             surrounding = [
-                {"id": cue.index, "text": cue.original, "translation": cue.translation}
+                {"id": cue.index, "text": cue.original}
+                | ({"translation": cue.translation} if cue.translation else {})
                 for cue in cues[low:high]
                 if cue is not target
             ]
@@ -625,7 +631,10 @@ class Pipeline:
         rules = self.cue_rules
 
         def compute() -> list[dict[str, Any]]:
-            return to_records(CueBuilder(rules).build(units))
+            cues = CueBuilder(rules).build(units)
+            if self.state.transcribed_only:
+                cues = [replace(cue, translation="") for cue in cues]
+            return to_records(cues)
 
         raw = self._run_stage(
             Stage.CUES, asdict(rules), compute, upstream=self.state.keys[Stage.TRANSLATION]
@@ -656,23 +665,44 @@ class Pipeline:
         self.state.keys.pop(Stage.CUES, None)
         return self.build_cues()
 
+    def shown_text(self, cue: Cue) -> str:
+        if self.state.transcribed_only:
+            return cue.translation or cue.original
+        return cue.translation
+
     def export(
         self, output_dir: Path | None = None, vtt: bool = False, extras: bool = True
     ) -> list[Path]:
         if not self.state.cues:
             self.build_cues()
         self.progress(Stage.EXPORT, 0.0, STAGE_LABELS[Stage.EXPORT])
+        cues = self.state.cues
+        language = self.state.language or "und"
+        target = self.settings.translation.target_language
+        if self.state.transcribed_only:
+            if not any(cue.translation for cue in cues):
+                target = language
+            cues = [replace(cue, translation=self.shown_text(cue)) for cue in cues]
         files = self.services.subtitle_writer.write(
-            self.state.cues,
+            cues,
             self.state.media,
-            self.state.language or "und",
-            self.settings.translation.target_language,
+            language,
+            target,
             output_dir,
             vtt,
             extras,
         )
         self.progress(Stage.EXPORT, 1.0, STAGE_LABELS[Stage.EXPORT])
         return files
+
+    def _keep_transcript(self, units: list[Unit]) -> list[Unit]:
+        self._release_transcriber()
+        prefer_named_versions(units, self.name_fixer)
+        for unit in units:
+            unit.translation = unit.text
+        self.state.keys[Stage.TRANSLATION] = self.state.keys[Stage.REVIEW] + "-transcribed"
+        self.state.backends["translation"] = "not translated (transcribe only)"
+        return units
 
     def _keep_original_language(self, units: list[Unit]) -> list[Unit]:
         prefer_named_versions(units, self.name_fixer)
