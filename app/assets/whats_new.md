@@ -1,3 +1,7 @@
+## 1.9.1
+
+- **The faster reviewing and translating now works on every PC.** If you downloaded the qwen3.5 model a while ago, the app was still using it the slow way. The first time you generate subtitles, the app prepares the model (usually under a minute, nothing to download). It needs about 6 GB of free disk space.
+
 ## 1.9.0
 
 - **Only transcribe, don't translate:** a new option under **To**. The app writes what is said in the language of the clip and skips the AI review and the translation, so it finishes much sooner. It does not need Ollama.

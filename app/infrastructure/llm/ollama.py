@@ -4,9 +4,12 @@ import contextlib
 import json
 import logging
 import re
+import shutil
+import struct
 import subprocess
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -21,6 +24,7 @@ from app.infrastructure.llm.http import (
     parse_json_object,
     validated_base_url,
 )
+from app.infrastructure.llm.text_model import SPLIT_VERSIONS, text_only_pieces
 from app.infrastructure.process import start_in_background, stop_process_tree
 from app.infrastructure.system_probe import ollama_executable
 
@@ -33,6 +37,8 @@ STARTUP_POLL_SECONDS = 0.5
 UNLOAD_SECONDS = 15.0
 TEXT_ONLY_NAMESPACE = "cliptranslator"
 MODEL_BLOB = re.compile(r"^FROM .*sha256-([0-9a-f]{64})", re.MULTILINE)
+MODEL_PATH = re.compile(r"^FROM (.*sha256-[0-9a-f]{64})", re.MULTILINE)
+SPARE_DISK_MB = 2048
 RESERVED_VRAM_MB = 700
 SMALL_RESERVE_MB = 350
 DRAFT_TOKENS = 3
@@ -171,7 +177,7 @@ class OllamaModel:
                 "or choose API translation in Settings."
             )
         self.pull(progress)
-        self._use_text_only_version()
+        self._use_text_only_version(progress)
         if self.is_loaded():
             if self._free_mb is not None:
                 return []
@@ -185,30 +191,56 @@ class OllamaModel:
         while self.is_loaded() and time.monotonic() < deadline:
             time.sleep(STARTUP_POLL_SECONDS)
 
-    def _use_text_only_version(self) -> None:
+    def _use_text_only_version(self, progress: Callable[[float, str], None] | None = None) -> None:
         try:
-            self._runs_as, self._shape = self._text_only_version()
-        except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
+            self._runs_as, self._shape = self._text_only_version(progress)
+        except (httpx.HTTPError, OSError, KeyError, TypeError, ValueError, struct.error) as error:
             log.info("Using %s as it is: %s", self.model, error)
             self._runs_as, self._shape = self.model, None
 
-    def _text_only_version(self) -> tuple[str, ModelShape | None]:
+    def _text_only_version(
+        self, progress: Callable[[float, str], None] | None = None
+    ) -> tuple[str, ModelShape | None]:
         details = self._show(self.model)
         blobs = MODEL_BLOB.findall(details.get("modelfile", ""))
-        if len(blobs) != 2 or "projector_info" not in details or not details.get("renderer"):
+        text_blob = blobs[0] if len(blobs) == 2 and "projector_info" in details else None
+        old_format = len(blobs) == 1 and blobs[0] in SPLIT_VERSIONS
+        if old_format:
+            text_blob = SPLIT_VERSIONS[blobs[0]]
+        if text_blob is None or not details.get("renderer"):
+            log.info("Using %s as it is: it has no separate text part.", self.model)
             return self.model, None
         name = f"{TEXT_ONLY_NAMESPACE}/{self.model.rsplit('/', 1)[-1]}"
         sizes = self._sizes()
-        if name not in sizes or MODEL_BLOB.findall(self._show(name)["modelfile"]) != blobs[:1]:
-            request = {"model": name, "files": {"model.gguf": f"sha256:{blobs[0]}"}}
+        if name not in sizes or MODEL_BLOB.findall(self._show(name)["modelfile"]) != [text_blob]:
+            if old_format:
+                self._add_text_part(details["modelfile"], text_blob, progress)
+            request = {"model": name, "files": {"model.gguf": f"sha256:{text_blob}"}}
             request |= {key: details[key] for key in ("template", "renderer", "parser")}
             self._client.post(
                 f"{self.url}/api/create", json=request | {"stream": False}
             ).raise_for_status()
             sizes = self._sizes()
-        info = details["model_info"]
+        info = self._show(name)["model_info"]
         blocks = int(info[f"{info['general.architecture']}.block_count"])
         return name, ModelShape(sizes[name] / MB, blocks)
+
+    def _add_text_part(
+        self,
+        modelfile: str,
+        text_blob: str,
+        progress: Callable[[float, str], None] | None,
+    ) -> None:
+        address = f"{self.url}/api/blobs/sha256:{text_blob}"
+        if self._client.head(address).status_code == httpx.codes.OK:
+            return
+        source = Path(MODEL_PATH.findall(modelfile)[0])
+        needed = source.stat().st_size + SPARE_DISK_MB * MB
+        if shutil.disk_usage(source.parent).free < needed:
+            raise OSError(f"{needed / 1024 / MB:.0f} GB of free disk space are needed")
+        log.info("Preparing the text part of %s. This happens only once.", self.model)
+        report = None if progress is None else lambda fraction: progress(fraction, "preparing")
+        self._client.post(address, content=text_only_pieces(source, report)).raise_for_status()
 
     def _show(self, name: str) -> dict[str, Any]:
         response = self._client.post(f"{self.url}/api/show", json={"model": name})
