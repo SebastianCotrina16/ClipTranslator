@@ -35,6 +35,8 @@ class FakeOllama:
         self.models = {"qwen3.5:9b": 6_600_000_000}
         self.created: list[dict] = []
         self.chats: list[dict] = []
+        self.loaded: list[str] = []
+        self.unloads = 0
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -42,7 +44,11 @@ class FakeOllama:
         if path == "/api/version":
             return httpx.Response(200, json={"version": "1"})
         if path == "/api/ps":
-            return httpx.Response(200, json={"models": []})
+            return httpx.Response(200, json={"models": [{"name": name} for name in self.loaded]})
+        if path == "/api/generate":
+            self.unloads += 1
+            self.loaded.clear()
+            return httpx.Response(200, json={})
         if path == "/api/tags":
             models = [{"name": name, "size": size} for name, size in self.models.items()]
             return httpx.Response(200, json={"models": models})
@@ -63,6 +69,7 @@ class FakeOllama:
                 200, json=details | ({"projector_info": {}} if len(blobs) > 1 else {})
             )
         self.chats.append(body)
+        self.loaded = [body["model"]]
         return httpx.Response(200, json={"message": {"content": "{}"}, "done": True})
 
 
@@ -114,3 +121,16 @@ def test_a_failure_while_drafting_is_retried_without_it(monkeypatch: pytest.Monk
     model.complete("system", "user", {})
     model.complete("system", "user", {})
     assert drafts == [3, None, None]
+
+
+def test_a_model_left_loaded_does_not_skip_the_memory_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = FakeOllama([TEXT, VISION])
+    first = prepared(server, 4400, monkeypatch)
+    first.prepare()
+    assert server.unloads == 0
+    prepared(server, 4400, monkeypatch)
+    assert server.unloads == 1
+    layers = [chat["options"]["num_gpu"] for chat in server.chats]
+    assert layers[0] == layers[1] < 34

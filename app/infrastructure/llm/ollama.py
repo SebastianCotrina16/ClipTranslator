@@ -30,6 +30,7 @@ OLLAMA_DOWNLOAD_URL = "https://ollama.com/download"
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 STARTUP_SECONDS = 30.0
 STARTUP_POLL_SECONDS = 0.5
+UNLOAD_SECONDS = 15.0
 TEXT_ONLY_NAMESPACE = "cliptranslator"
 MODEL_BLOB = re.compile(r"^FROM .*sha256-([0-9a-f]{64})", re.MULTILINE)
 RESERVED_VRAM_MB = 700
@@ -172,9 +173,17 @@ class OllamaModel:
         self.pull(progress)
         self._use_text_only_version()
         if self.is_loaded():
-            return []
+            if self._free_mb is not None:
+                return []
+            self.unload()
+            self._wait_until_unloaded()
         self._free_mb = free_vram_mb()
         return self._vram_warnings()
+
+    def _wait_until_unloaded(self) -> None:
+        deadline = time.monotonic() + UNLOAD_SECONDS
+        while self.is_loaded() and time.monotonic() < deadline:
+            time.sleep(STARTUP_POLL_SECONDS)
 
     def _use_text_only_version(self) -> None:
         try:

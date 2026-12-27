@@ -1,3 +1,7 @@
+## 1.8.2
+
+- Fixed: if the translation model was still loaded from before, the app could use too much of your GPU memory. The limit now always applies.
+
 ## 1.8.1
 
 - **Update Ollama from the app:** if your Ollama is too old for the new translation speed, a message appears at the top. Click **Update Ollama** and the app does the rest. Your models are kept.
